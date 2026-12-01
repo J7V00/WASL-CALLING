@@ -19,8 +19,9 @@ Wasl is an invite-only, Arabic RTL voice and video calling app. It uses Firebase
    ```sh
    npm install
    npx firebase-tools login
-   npx firebase-tools use --add
    ```
+
+   This checkout is already associated with the Firebase project `wasl-calling`.
 
 6. Deploy the Firebase rules, indexes, and web/Android call functions:
 

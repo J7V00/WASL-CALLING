@@ -295,6 +295,7 @@ function App() {
     if (!nativeCallAction) return;
     if (nativeCallAction.action === "answer") {
       if (incoming?.callId !== nativeCallAction.callId) return;
+      if (!members.some((member) => member.id === incoming.from)) return;
       setNativeCallAction(null);
       void acceptCall(true);
       return;
@@ -313,7 +314,7 @@ function App() {
       incomingRef.current = null;
       setIncoming(null);
     }
-  }, [nativeCallAction, incoming]);
+  }, [nativeCallAction, incoming, members]);
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -741,7 +742,7 @@ function App() {
         setIncoming(null);
       }
       if (callRef.current || incomingRef.current) return;
-      const invite = snapshot.docs.find((entry) => membersRef.current.some((member) => member.id === entry.data().caller_id));
+      const invite = snapshot.docs[0];
       if (!invite) return;
       const data = invite.data();
       const newIncoming = {
@@ -1015,7 +1016,7 @@ function App() {
       localStorage.setItem(`wasl_push_token_${user.uid}`, deviceId);
       setPushTokenId(deviceId);
       setPushEnabled(true);
-      setPushMessage("تم تفعيل تنبيهات المكالمات لهذا الجهاز. اسمح بإشعارات Wasl من إعدادات الجهاز أيضاً.");
+      setPushMessage("تم تفعيل إشعارات المتصفح. عند إغلاق وصل يظهر إشعار عادي فقط؛ الشاشة فوق التطبيقات تحتاج نسخة أندرويد الأصلية.");
     } catch (error) {
       setPushMessageError(true);
       setPushMessage(`تعذر تفعيل التنبيهات: ${friendlyError(error)}`);
@@ -1384,7 +1385,7 @@ function App() {
     }
     const peer = members.find((member) => member.id === incoming.from);
     if (!peer) {
-      setIncoming(null);
+      setCallError("جارٍ تحميل بيانات المتصل. انتظر لحظة ثم حاول الرد مجدداً.");
       return;
     }
     const active: ActiveCall = {
