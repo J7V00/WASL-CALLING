@@ -13,7 +13,8 @@ Wasl is an invite-only, Arabic RTL voice and video calling app. It uses Firebase
    ```
 
    `VITE_FIREBASE_DATABASE_URL` must exactly match the Realtime Database URL and `VITE_FIREBASE_VAPID_KEY` is the public Web Push certificate key. Client config values are public; do not put service-account keys or other server secrets in `.env`.
-4. Install the Firebase CLI, sign in, and select the project:
+4. For Android, register an Android app in the same Firebase project with package name `com.wasl.privatecalling`, download `google-services.json`, and put it at `android/app/google-services.json`. For iOS, register the matching bundle ID in Firebase and add its `GoogleService-Info.plist` to the generated Xcode project.
+5. Install the Firebase CLI, sign in, and select the project:
 
    ```sh
    npm install
@@ -21,26 +22,35 @@ Wasl is an invite-only, Arabic RTL voice and video calling app. It uses Firebase
    npx firebase-tools use --add
    ```
 
-5. Deploy Firestore rules/indexes, RTDB rules, and the presence mirror:
+6. For iOS native incoming calls, create an APNs authentication key in the Apple Developer portal and enable **Push Notifications** and **Background Modes → Voice over IP** for the app. In the project root, securely set the key values (the CLI prompts for each value; never commit them):
+
+   ```sh
+   npx firebase-tools functions:secrets:set APNS_KEY_ID
+   npx firebase-tools functions:secrets:set APNS_TEAM_ID
+   npx firebase-tools functions:secrets:set APNS_PRIVATE_KEY
+   ```
+
+   `APNS_PRIVATE_KEY` is the contents of the Apple `.p8` key. The default APNs environment is `sandbox`; set `APNS_ENVIRONMENT=production` in `functions/.env.<project-id>` for a production-signed iOS app. The default bundle ID is `com.wasl.privatecalling`.
+7. Deploy Firestore rules/indexes, RTDB rules, and Cloud Functions:
 
    ```sh
    npx firebase-tools deploy --only firestore:rules,firestore:indexes,database,functions
    ```
 
-   The Realtime Database instance and Cloud Functions must use compatible regions. If the RTDB is not in `us-central1`, change the `region` in `functions/index.js` to match before deploying. Deploying Cloud Functions requires a Firebase project on the Blaze plan.
-6. In **Firestore Data**, bootstrap the first admin by creating a document in `allowed_emails`. Use the lowercase email as the document ID, with fields:
+   Cloud Functions and the scheduled missed-call cleanup require the **Blaze** plan. The Realtime Database instance and Cloud Functions must use compatible regions. If the RTDB is not in `us-central1`, change the `region` in `functions/index.js` to match before deploying.
+8. In **Firestore Data**, bootstrap the first admin by creating a document in `allowed_emails`. Use the lowercase email as the document ID, with fields:
 
    Add these fields: `email` (string, same lowercase address), `role` (`admin`), `default_display_name` (string), and `is_active` (boolean). `created_at` may be added as a Firestore timestamp.
 
    Create additional invites through the Admin screen once the owner has registered and signed in. Users must create an account with an email already in this active allowlist. If an account is created for an unauthorized email, Wasl immediately attempts to delete it and signs out.
-7. Start the app:
+9. Start the web app:
 
    ```sh
    npm run dev
    ```
 
    For production, serve the app over HTTPS; browsers require a secure context for camera and microphone access.
-8. For Render hosting, push the project to GitHub and create a **Static Site** in Render from that repository. The included [`render.yaml`](./render.yaml) builds with `npm install && npm run build`, publishes `dist`, and rewrites app routes. Add the listed `VITE_FIREBASE_*` variables and VAPID key in Render's environment settings. After Render provides the site URL, add its domain (without `https://`) under **Authentication → Settings → Authorized domains** in Firebase Console. Firebase Functions still need to be deployed separately using the Firebase CLI command above.
+10. For Render hosting, push the project to GitHub and create a **Static Site** in Render from that repository. The included [`render.yaml`](./render.yaml) builds with `npm install && npm run build`, publishes `dist`, and rewrites app routes. Add the listed `VITE_FIREBASE_*` variables and VAPID key in Render's environment settings. After Render provides the site URL, add its domain (without `https://`) under **Authentication → Settings → Authorized domains** in Firebase Console. Firebase Functions still need to be deployed separately using the Firebase CLI command above.
 
 ## Configuration
 
@@ -64,13 +74,25 @@ TURN credentials are delivered to web clients, so use short-lived credentials fr
 
 ## Background incoming-call notifications
 
-Each user must sign in on each device, press the bell button in Wasl, and allow notifications. This saves an FCM token under `push_tokens/{uid}/devices/{deviceId}`. The `notifyIncomingCall` Cloud Function sends a data-only push when a Firestore call is created; the service worker shows a notification and opens Wasl when tapped. The notification uses the recipient's private nickname for the caller when available. `clearIncomingCallNotification` dismisses it when the call is answered, rejected, ended, or missed. Deploy both functions with the Firebase CLI command above.
+Each user must sign in on each device and press the bell button in Wasl to register that device for incoming calls. On native apps, allow the requested permissions; on Android, also allow full-screen notifications when Wasl opens the Android setting. Tokens are stored under `push_tokens/{uid}/devices/{deviceId}`. The `notifyIncomingCall` Cloud Function uses Android high-priority FCM and iOS APNs VoIP pushes to show the native incoming-call screen. The caller appears with the callee's private nickname when available. `clearIncomingCallNotification` ends the native alert, and `expireRingingCalls` marks unanswered calls as missed after about 45 seconds. Calls can be started even when the member's presence says offline; the device still needs power, network access, and a registered push token to receive an alert.
 
-Use the site over HTTPS. On iPhone/iPad, open Wasl in Safari, use **Share → Add to Home Screen**, launch the installed Wasl app, sign in, and allow notifications; background Web Push on iOS requires iOS/iPadOS 16.4 or newer and an installed web app. On Android, allow notifications for the browser or installed Wasl app. Browser/OS power-saving settings may still delay delivery.
+### Native Android and iOS apps
 
-The ringtone menu in Wasl selects one of three locally generated tones for an open page. When the page is closed, the notification uses the operating system's default notification sound; web apps cannot set a custom notification sound or force a heads-up banner/full-screen call UI. Android notification pop-up, sound, and vibration depend on the user's system notification/channel settings; iOS follows Focus and notification settings.
+The Android Capacitor project is included. Install Android Studio and its SDK, add `google-services.json` as described above, then run:
 
-These are Web Push call alerts, not native phone calls: a notification can wake the service worker while Wasl is closed if the device is on and online, but it cannot ring a powered-off phone or guarantee a full-screen native call UI. A recipient taps the notification to open Wasl and accept while the call is still ringing. Native custom call sounds and CallKit/Android ConnectionService behavior require separate native mobile apps.
+```sh
+npm run android
+```
+
+Android requires API 26 or newer. The first run of the bell button asks for microphone and notification access and, when needed, opens Android's **Full-screen notifications** setting. Android 14+ or Google Play may restrict full-screen intent access; without it, users receive a notification instead of the full-screen screen. The native incoming screen uses the phone's ringtone/vibration settings. The in-app ringtone selector changes the web-page ringtone only.
+
+There is not yet a generated iOS project in this checkout. On a Mac with full Xcode and the required iOS tooling installed, generate it once with `npx cap add ios`, then place `GoogleService-Info.plist` in the Xcode app target, set the bundle ID to `com.wasl.privatecalling`, and enable **Push Notifications** and **Background Modes → Voice over IP** (and **Audio** for an active background call). Add `NSCameraUsageDescription` and `NSMicrophoneUsageDescription` in the app target's Info settings with Arabic explanations that Wasl uses the camera and microphone for calls. Build and run on a real iPhone with:
+
+```sh
+npm run ios
+```
+
+Native calls are not ordinary carrier calls and cannot ring a powered-off or offline phone. Force-stopping the app, disabling notifications, Focus/Do Not Disturb, battery restrictions, missing APNs credentials, or missing full-screen permission can prevent or reduce alerts. On iOS, a user force-quit may prevent background VoIP delivery until Wasl is opened again. The browser/PWA version cannot display a native call UI over other apps; its notification must be tapped to return to Wasl.
 
 ## Wasl brand assets
 
@@ -96,6 +118,7 @@ The `firestore.rules`, `database.rules.json`, and `firestore.indexes.json` files
 4. Confirm both appear in the directory and their online badges update. In the first browser, save a nickname for the second member and confirm only the first browser displays it.
 5. Start a voice or video call from either browser. Accept it in the other, verify two-way audio/video, mute, camera toggle, timer, and hang-up. Confirm the call appears in each participant's recents with their own saved name.
 6. Repeat and decline a call, then test missed-call behavior by leaving the incoming alert unanswered for 45 seconds. Test across different networks when possible; configure TURN if STUN-only connectivity fails.
+7. For native background testing, install Wasl on two real devices, sign in on both, press the bell on each device, grant permissions, and verify Android's full-screen access. Lock the receiving phone and call it from the other device. Answer, verify two-way audio/video, mute, camera toggle, and hang up. Also test Android while Wasl is removed from Recents and iOS while Wasl is backgrounded; force-stop/force-quit behavior is limited by the operating system.
 
 ## Commands
 

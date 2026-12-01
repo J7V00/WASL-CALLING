@@ -27,6 +27,8 @@ import {
   writeBatch,
 } from "firebase/firestore";
 import type { Unsubscribe } from "firebase/firestore";
+import { Capacitor } from "@capacitor/core";
+import type { PluginListenerHandle } from "@capacitor/core";
 import {
   deleteToken,
   getMessaging,
@@ -40,6 +42,7 @@ import {
   serverTimestamp as realtimeServerTimestamp,
   set,
 } from "firebase/database";
+import { CallEndReason, CallKit } from "ionic-callkit";
 import {
   ArrowDownLeft, ArrowLeft, ArrowUpLeft, Bell, Check, CircleHelp, Clock3,
   Headphones, Heart, LogOut, Mic, MicOff, MoreHorizontal, Phone, PhoneCall,
@@ -51,6 +54,7 @@ import type { AllowedEmail, CallLog, Member } from "./lib/firebase.ts";
 
 type CallMode = "voice" | "video";
 type RingtoneStyle = "wasl" | "classic" | "soft";
+type NativeCallAction = { callId: string; action: "answer" | "reject" | "end" };
 type ActiveCall = {
   id: string;
   peer: Member;
@@ -217,6 +221,8 @@ function App() {
   const [pushMessageError, setPushMessageError] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushTokenId, setPushTokenId] = useState("");
+  const [nativeIncomingCallId, setNativeIncomingCallId] = useState<string | null>(null);
+  const [nativeCallAction, setNativeCallAction] = useState<NativeCallAction | null>(null);
   const incomingCallsUnsubscribe = useRef<Unsubscribe | null>(null);
   const callUnsubscribes = useRef<Unsubscribe[]>([]);
   const pushWorkerRegistration = useRef<ServiceWorkerRegistration | null>(null);
@@ -231,6 +237,154 @@ function App() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
+  const nativeCallSetup = useRef<Promise<void> | null>(null);
+  const userRef = useRef(user);
+
+  function configureNativeCalls() {
+    if (!Capacitor.isNativePlatform()) return Promise.resolve();
+    if (!nativeCallSetup.current) {
+      nativeCallSetup.current = CallKit.setup({
+        appName: "وصل",
+        supportsVideo: true,
+        android: {
+          selfManaged: true,
+          incomingCallScreen: "native",
+          incomingCallChannelName: "مكالمات وصل",
+          foregroundService: {
+            channelId: "wasl-active-call",
+            channelName: "مكالمات وصل",
+            notificationTitle: "مكالمة نشطة عبر وصل",
+            notificationIcon: "ic_launcher",
+          },
+          answerReachabilityTimeout: 25000,
+          canMakeMultipleCalls: false,
+        },
+        ios: { includesCallsInRecents: true },
+      }).catch((error: unknown) => {
+        nativeCallSetup.current = null;
+        throw error;
+      });
+    }
+    return nativeCallSetup.current;
+  }
+
+  async function saveNativeCallToken(ownerId: string, token: string) {
+    if (!db) throw new Error("تعذر حفظ رمز المكالمة قبل إعداد Firebase.");
+    const platform = Capacitor.getPlatform();
+    if (platform !== "ios" && platform !== "android") return;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const deviceId = `${platform}-${hash}`;
+    await setDoc(doc(db, "push_tokens", ownerId, "devices", deviceId), {
+      owner_id: ownerId,
+      token,
+      platform,
+      updated_at: serverTimestamp(),
+      user_agent: `${platform} native app`,
+    }, { merge: true });
+    localStorage.setItem(`wasl_native_push_token_${ownerId}`, deviceId);
+    setPushTokenId(deviceId);
+    setPushEnabled(true);
+  }
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    if (!nativeCallAction) return;
+    if (nativeCallAction.action === "answer") {
+      if (incoming?.callId !== nativeCallAction.callId) return;
+      setNativeCallAction(null);
+      void acceptCall(true);
+      return;
+    }
+    if (nativeCallAction.action === "reject") {
+      if (incoming?.callId !== nativeCallAction.callId) return;
+      setNativeCallAction(null);
+      void declineCall(true);
+      return;
+    }
+    setNativeCallAction(null);
+    setNativeIncomingCallId(null);
+    if (callRef.current?.id === nativeCallAction.callId) {
+      void finishCall(false, "completed", true);
+    } else if (incomingRef.current?.callId === nativeCallAction.callId) {
+      incomingRef.current = null;
+      setIncoming(null);
+    }
+  }, [nativeCallAction, incoming]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void configureNativeCalls()
+      .then(async () => {
+        await CallKit.setAvailable({ available: Boolean(user) });
+        const storageKey = user ? `wasl_native_push_token_${user.uid}` : "";
+        if (user && localStorage.getItem(storageKey)) {
+          const { token } = await CallKit.registerVoipToken();
+          await saveNativeCallToken(user.uid, token);
+        }
+      })
+      .catch((error: unknown) => setCallError(`تعذر ضبط استقبال المكالمات: ${friendlyError(error)}`));
+  }, [user]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let disposed = false;
+    const listeners: PluginListenerHandle[] = [];
+    const addNativeAction = (action: NativeCallAction["action"], callId: string) => {
+      setNativeIncomingCallId(callId);
+      setNativeCallAction({ callId, action });
+    };
+    void (async () => {
+      await configureNativeCalls();
+      listeners.push(await CallKit.addListener("voipToken", ({ token }) => {
+        const ownerId = userRef.current?.uid;
+        if (ownerId) {
+          void saveNativeCallToken(ownerId, token)
+            .catch((error: unknown) => setCallError(`تعذر تحديث تسجيل المكالمات: ${friendlyError(error)}`));
+        }
+      }));
+      listeners.push(await CallKit.addListener("incomingCall", ({ callId }) => setNativeIncomingCallId(callId)));
+      listeners.push(await CallKit.addListener("callAnswered", ({ callId }) => addNativeAction("answer", callId)));
+      listeners.push(await CallKit.addListener("callRejected", ({ callId }) => addNativeAction("reject", callId)));
+      listeners.push(await CallKit.addListener("callEnded", ({ callId }) => addNativeAction("end", callId)));
+      listeners.push(await CallKit.addListener("muted", ({ callId, muted }) => {
+        const active = callRef.current;
+        if (!active || active.id !== callId) return;
+        active.localStream?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+        const updated = { ...active, muted };
+        callRef.current = updated;
+        setCall(updated);
+      }));
+      listeners.push(await CallKit.addListener("speakerChanged", ({ callId, on }) => {
+        if (callId && callRef.current?.id !== callId) return;
+        setSpeakerOn(on);
+      }));
+      if (disposed) {
+        listeners.forEach((listener) => void listener.remove());
+        return;
+      }
+      if (Capacitor.getPlatform() === "android") await CallKit.setReachable();
+      const { events } = await CallKit.getInitialEvents();
+      for (const event of events) {
+        const callId = event.data.callId;
+        if (typeof callId !== "string") continue;
+        if (event.name === "incomingCall") setNativeIncomingCallId(callId);
+        else if (event.name === "callAnswered") addNativeAction("answer", callId);
+        else if (event.name === "callRejected") addNativeAction("reject", callId);
+        else if (event.name === "callEnded") addNativeAction("end", callId);
+      }
+      await CallKit.clearInitialEvents();
+    })().catch((error: unknown) => {
+      if (!disposed) setCallError(`تعذر تهيئة واجهة المكالمات الأصلية: ${friendlyError(error)}`);
+    });
+    return () => {
+      disposed = true;
+      listeners.forEach((listener) => void listener.remove());
+    };
+  }, []);
 
   useEffect(() => {
     if (!auth) {
@@ -407,7 +561,10 @@ function App() {
       setPushTokenId("");
       return;
     }
-    const savedTokenId = localStorage.getItem(`wasl_push_token_${user.uid}`);
+    const storageKey = Capacitor.isNativePlatform()
+      ? `wasl_native_push_token_${user.uid}`
+      : `wasl_push_token_${user.uid}`;
+    const savedTokenId = localStorage.getItem(storageKey);
     setPushTokenId(savedTokenId ?? "");
     setPushEnabled(Boolean(savedTokenId));
   }, [user]);
@@ -637,7 +794,12 @@ function App() {
     });
   }, [call?.remoteStream, call?.mode]);
   useEffect(() => {
-    if (!incoming || ringtoneMuted || !("AudioContext" in window)) return;
+    if (
+      !incoming
+      || ringtoneMuted
+      || (Capacitor.isNativePlatform() && nativeIncomingCallId === incoming.callId)
+      || !("AudioContext" in window)
+    ) return;
     const context = new AudioContext();
     const oscillator = context.createOscillator();
     const gain = context.createGain();
@@ -659,7 +821,7 @@ function App() {
       oscillator.stop();
       void context.close();
     };
-  }, [incoming, ringtoneMuted, ringtoneStyle]);
+  }, [incoming, nativeIncomingCallId, ringtoneMuted, ringtoneStyle]);
   useEffect(() => {
     if (call?.status !== "active") return;
     const timer = window.setInterval(() => {
@@ -668,7 +830,15 @@ function App() {
     return () => window.clearInterval(timer);
   }, [call?.status]);
   useEffect(() => {
-    if (!call || !("setSinkId" in HTMLMediaElement.prototype) || !navigator.mediaDevices?.enumerateDevices) {
+    if (!call) {
+      setSpeakerSupported(false);
+      return;
+    }
+    if (Capacitor.isNativePlatform()) {
+      setSpeakerSupported(true);
+      return;
+    }
+    if (!("setSinkId" in HTMLMediaElement.prototype) || !navigator.mediaDevices?.enumerateDevices) {
       setSpeakerSupported(false);
       return;
     }
@@ -779,6 +949,27 @@ function App() {
     setPushMessage("");
     setPushMessageError(false);
     try {
+      if (Capacitor.isNativePlatform()) {
+        await configureNativeCalls();
+        const permissions = await CallKit.requestPermissions({ permissions: ["microphone", "notifications"] });
+        if (permissions.microphone !== "granted") {
+          throw new Error("اسمح لوصل باستخدام الميكروفون من إعدادات الجهاز حتى تعمل المكالمات.");
+        }
+        if (Capacitor.getPlatform() === "android") {
+          if (permissions.notifications !== "granted") {
+            throw new Error("اسمح بإشعارات المكالمات من إعدادات Android.");
+          }
+          const fullScreenPermission = await CallKit.canUseFullScreenIntent();
+          if (!fullScreenPermission.value) await CallKit.openFullScreenIntentSettings();
+        }
+        const { token } = await CallKit.registerVoipToken();
+        await saveNativeCallToken(user.uid, token);
+        await CallKit.setAvailable({ available: true });
+        setPushMessage(Capacitor.getPlatform() === "android"
+          ? "تم تفعيل المكالمات الأصلية. اسمح بملء الشاشة من إعدادات Android لعرضها فوق التطبيقات."
+          : "تم تفعيل استقبال المكالمات الأصلية عبر شاشة iPhone.");
+        return;
+      }
       if (!firebaseVapidKey) {
         throw new Error("أضف مفتاح VAPID إلى VITE_FIREBASE_VAPID_KEY في ملف .env ثم أعد تشغيل التطبيق.");
       }
@@ -817,6 +1008,7 @@ function App() {
       await setDoc(doc(db, "push_tokens", user.uid, "devices", deviceId), {
         owner_id: user.uid,
         token,
+        platform: "web",
         updated_at: serverTimestamp(),
         user_agent: navigator.userAgent.slice(0, 300),
       }, { merge: true });
@@ -872,12 +1064,23 @@ function App() {
   async function signOut() {
     await updatePresence(false);
     if (user && db && firebaseApp) {
-      const deviceId = pushTokenId || localStorage.getItem(`wasl_push_token_${user.uid}`);
       try {
-        if (deviceId) await deleteDoc(doc(db, "push_tokens", user.uid, "devices", deviceId));
-        await deleteToken(getMessaging(firebaseApp));
-        localStorage.removeItem(`wasl_push_token_${user.uid}`);
-        pushWorkerRegistration.current = null;
+        if (Capacitor.isNativePlatform()) {
+          const storageKey = `wasl_native_push_token_${user.uid}`;
+          const deviceId = pushTokenId || localStorage.getItem(storageKey);
+          if (deviceId) await deleteDoc(doc(db, "push_tokens", user.uid, "devices", deviceId));
+          await CallKit.setAvailable({ available: false });
+          await CallKit.unregisterVoipToken();
+          localStorage.removeItem(storageKey);
+        } else {
+          const deviceId = pushTokenId || localStorage.getItem(`wasl_push_token_${user.uid}`);
+          if (deviceId) await deleteDoc(doc(db, "push_tokens", user.uid, "devices", deviceId));
+          await deleteToken(getMessaging(firebaseApp));
+          localStorage.removeItem(`wasl_push_token_${user.uid}`);
+          pushWorkerRegistration.current = null;
+        }
+        setPushTokenId("");
+        setPushEnabled(false);
       } catch (error) {
         setPushMessage(`تعذر إزالة تسجيل الإشعارات من هذا الجهاز: ${friendlyError(error)}`);
       }
@@ -1052,6 +1255,10 @@ function App() {
         const startedAt = Date.now();
         if (callRef.current) callRef.current = { ...callRef.current, status: "active", startedAt };
         setCall((current) => current ? { ...current, status: "active", startedAt } : current);
+        if (Capacitor.isNativePlatform()) {
+          void CallKit.setCallActive({ callId: active.id })
+            .catch((error: unknown) => setCallError(`تعذر تحديث حالة المكالمة في النظام: ${friendlyError(error)}`));
+        }
       }
       if (peer.connectionState === "failed") {
         setCallError("انقطع الاتصال. تحقق من الشبكة أو إعدادات TURN.");
@@ -1126,11 +1333,6 @@ function App() {
 
   async function startCall(member: Member, mode: CallMode) {
     if (!db || !user) return;
-    if (!onlineIds.has(member.id)) {
-      setCallError("هذا العضو غير متصل الآن.");
-      window.setTimeout(() => setCallError(""), 3000);
-      return;
-    }
     const active: ActiveCall = {
       id: crypto.randomUUID(), peer: member, mode, direction: "outgoing", status: "ringing",
       createdAt: new Date().toISOString(),
@@ -1149,6 +1351,15 @@ function App() {
         status: "ringing",
         created_at: serverTimestamp(),
       });
+      if (Capacitor.isNativePlatform()) {
+        await configureNativeCalls();
+        await CallKit.startCall({
+          callId: active.id,
+          calleeName: displayName(member),
+          handle: member.email,
+          hasVideo: mode === "video",
+        });
+      }
       const stream = await setupPeer(active);
       if (callRef.current?.id !== active.id) {
         stream.getTracks().forEach((track) => track.stop());
@@ -1161,8 +1372,16 @@ function App() {
     }
   }
 
-  async function acceptCall() {
+  async function acceptCall(fromNative = false) {
     if (!incoming || !db || !user) return;
+    if (!fromNative && Capacitor.isNativePlatform() && nativeIncomingCallId === incoming.callId) {
+      try {
+        await CallKit.answerCall({ callId: incoming.callId });
+        return;
+      } catch (error) {
+        setCallError(`تعذر الرد من شاشة المكالمة الأصلية: ${friendlyError(error)}`);
+      }
+    }
     const peer = members.find((member) => member.id === incoming.from);
     if (!peer) {
       setIncoming(null);
@@ -1178,6 +1397,7 @@ function App() {
     setSpeakerOn(true);
     incomingRef.current = null;
     setIncoming(null);
+    setNativeIncomingCallId(null);
     setCallSeconds(0);
     setCallError("");
     try {
@@ -1198,10 +1418,24 @@ function App() {
     }
   }
 
-  async function declineCall() {
+  async function declineCall(fromNative = false) {
     const declined = incoming;
+    if (
+      declined
+      && !fromNative
+      && Capacitor.isNativePlatform()
+      && nativeIncomingCallId === declined.callId
+    ) {
+      try {
+        await CallKit.rejectCall({ callId: declined.callId });
+        return;
+      } catch (error) {
+        setCallError(`تعذر الرفض من شاشة المكالمة الأصلية: ${friendlyError(error)}`);
+      }
+    }
     setIncoming(null);
     incomingRef.current = null;
+    setNativeIncomingCallId(null);
     if (declined && user && db) {
       try {
         await updateDoc(doc(db, "calls", declined.callId), { status: "rejected" });
@@ -1242,10 +1476,29 @@ function App() {
       .slice(0, 30));
   }
 
-  async function finishCall(notify = true, status: CallLog["status"] = "completed") {
+  async function finishCall(
+    notify = true,
+    status: CallLog["status"] = "completed",
+    fromNative = false,
+  ) {
     const active = callRef.current;
     if (!active) return;
     callRef.current = null;
+    setNativeIncomingCallId(null);
+    if (Capacitor.isNativePlatform() && !fromNative) {
+      try {
+        await CallKit.reportEndCall({
+          callId: active.id,
+          reason: status === "missed"
+            ? CallEndReason.Missed
+            : status === "declined"
+              ? CallEndReason.DeclinedElsewhere
+              : CallEndReason.RemoteEnded,
+        });
+      } catch (error) {
+        if (notify) setCallError(`تعذر إنهاء شاشة المكالمة الأصلية: ${friendlyError(error)}`);
+      }
+    }
     if (db) {
       try {
         await updateDoc(doc(db, "calls", active.id), {
@@ -1287,6 +1540,10 @@ function App() {
     const muted = !call.muted;
     call.localStream?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
     setCall({ ...call, muted });
+    if (Capacitor.isNativePlatform()) {
+      void CallKit.setMuted({ callId: call.id, muted })
+        .catch((error: unknown) => setCallError(`تعذر مزامنة كتم الصوت مع النظام: ${friendlyError(error)}`));
+    }
   }
 
   function toggleCamera() {
@@ -1299,6 +1556,12 @@ function App() {
   async function toggleSpeaker() {
     if (!call || !speakerSupported) return;
     try {
+      if (Capacitor.isNativePlatform()) {
+        const on = !speakerOn;
+        await CallKit.setSpeaker({ callId: call.id, on });
+        setSpeakerOn(on);
+        return;
+      }
       const outputs = (await navigator.mediaDevices.enumerateDevices()).filter((device) => device.kind === "audiooutput");
       const nextOutput = speakerOn
         ? outputs.find((device) => device.deviceId !== "default")
@@ -1394,7 +1657,7 @@ function App() {
           <div className="topbar-actions">
             <span className="online-indicator"><i /> {activeCount} متصل الآن</span>
             <button className="icon-button" title="المساعدة"><CircleHelp size={18} /></button>
-            <div className="ringtone-menu-anchor">
+            {!Capacitor.isNativePlatform() && <div className="ringtone-menu-anchor">
               <button className="icon-button" title="إعدادات الرنة" aria-label="إعدادات رنة المكالمات" aria-expanded={showRingtoneSettings} onClick={() => setShowRingtoneSettings(!showRingtoneSettings)}><Volume2 size={18} /></button>
               {showRingtoneSettings && <section className="ringtone-settings" aria-label="إعدادات رنة المكالمات">
                 <strong>رنة المكالمات</strong>
@@ -1407,7 +1670,7 @@ function App() {
                 <button className="button button-soft" onClick={previewRingtone}><Volume2 size={15} /> تجربة الرنة</button>
                 <small>هذه الرنة تعمل عندما تكون صفحة وصل مفتوحة. عند الإغلاق يستخدم النظام نغمة الإشعار الافتراضية.</small>
               </section>}
-            </div>
+            </div>}
             <button className={`icon-button notification-button ${pushEnabled ? "notifications-enabled" : ""}`} title={pushEnabled ? "تنبيهات المكالمات مفعّلة" : "تفعيل تنبيهات المكالمات"} aria-label={pushEnabled ? "تحديث تنبيهات المكالمات" : "تفعيل تنبيهات المكالمات"} disabled={pushSetupBusy} onClick={() => void enableCallNotifications()}><Bell size={18} /><i /></button>
           </div>
         </header>
@@ -1427,7 +1690,7 @@ function App() {
                 return <article className="member-card" key={member.id}>
                   <div className="member-card-top"><button className="more-button" title="تعديل الاسم الذي يظهر لك" onClick={() => { setNicknameMember(member); setNicknameDraft(member.nickname ?? ""); }}><MoreHorizontal size={19} /></button><span className={`status-pill ${online ? "is-online" : ""}`}><i />{online ? "متصل الآن" : "غير متصل"}</span></div>
                   <div className="member-identity"><div className={`avatar avatar-${index % 5}`}>{initials(displayName(member))}<span className={`avatar-status ${online ? "is-online" : ""}`} /></div><h3>{displayName(member)}</h3><span>{member.nickname ? `الاسم الرسمي: ${member.display_name}` : member.email}</span></div>
-                  <div className="member-actions"><button className="button button-soft" onClick={() => void startCall(member, "voice")} disabled={!online}><Phone size={16} /> صوتية</button><button className="button button-dark" onClick={() => void startCall(member, "video")} disabled={!online}><Video size={16} /> فيديو</button></div>
+                  <div className="member-actions"><button className="button button-soft" onClick={() => void startCall(member, "voice")}><Phone size={16} /> صوتية</button><button className="button button-dark" onClick={() => void startCall(member, "video")}><Video size={16} /> فيديو</button></div>
                 </article>;
               })}</div> : <div className="empty-state"><div><Users size={25} /></div><strong>{members.length ? "لا توجد نتائج" : "أنت أول من وصل!"}</strong><p>{members.length ? "جرّب البحث باسم آخر." : "أضف أعضاء إلى قائمة الدعوات لتبدأ دائرتك بالتكوّن."}</p>{isAdmin && <button className="button button-primary" onClick={() => setPage("admin")}><Plus size={16} /> دعوة عضو</button>}</div>}
             </section>
@@ -1464,7 +1727,7 @@ function App() {
 
       {nicknameMember && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setNicknameMember(null); }}><form className="nickname-modal" onSubmit={(event) => void saveNickname(event)}><button type="button" className="modal-close icon-button" onClick={() => setNicknameMember(null)}><X size={18} /></button><div className="modal-icon"><UserRound size={20} /></div><span className="eyebrow">اسمك الخاص</span><h2>كيف تحب أن تنادي {nicknameMember.display_name}؟</h2><p>هذا الاسم يظهر لك وحدك، ولن يتغير لدى بقية الأعضاء.</p><input autoFocus value={nicknameDraft} onChange={(event) => setNicknameDraft(event.target.value)} placeholder={nicknameMember.display_name} maxLength={60} /><div className="modal-actions"><button type="button" className="button button-soft" onClick={() => setNicknameMember(null)}>إلغاء</button><button type="submit" className="button button-primary"><Check size={16} /> حفظ الاسم</button></div></form></div>}
 
-      {incoming && <div className="incoming-backdrop"><div className="incoming-card"><button className="ringtone-toggle icon-button" title={ringtoneMuted ? "تشغيل التنبيه" : "كتم التنبيه"} onClick={() => setRingtoneMuted(!ringtoneMuted)}>{ringtoneMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}</button><div className="incoming-rings"><div className="avatar avatar-large">{initials(displayName(members.find((item) => item.id === incoming.from)))}</div><span /></div><span className="eyebrow">مكالمة {incoming.mode === "video" ? "فيديو" : "صوتية"} واردة</span><h2>{displayName(members.find((item) => item.id === incoming.from))}</h2><p>يتصل بك الآن...</p><div className="incoming-actions"><button className="call-control decline-control" onClick={() => void declineCall()}><PhoneOff size={20} /><span>رفض</span></button><button className="call-control accept-control" onClick={() => void acceptCall()}><Phone size={20} /><span>قبول</span></button></div></div></div>}
+      {incoming && (!Capacitor.isNativePlatform() || nativeIncomingCallId !== incoming.callId) && <div className="incoming-backdrop"><div className="incoming-card"><button className="ringtone-toggle icon-button" title={ringtoneMuted ? "تشغيل التنبيه" : "كتم التنبيه"} onClick={() => setRingtoneMuted(!ringtoneMuted)}>{ringtoneMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}</button><div className="incoming-rings"><div className="avatar avatar-large">{initials(displayName(members.find((item) => item.id === incoming.from)))}</div><span /></div><span className="eyebrow">مكالمة {incoming.mode === "video" ? "فيديو" : "صوتية"} واردة</span><h2>{displayName(members.find((item) => item.id === incoming.from))}</h2><p>يتصل بك الآن...</p><div className="incoming-actions"><button className="call-control decline-control" onClick={() => void declineCall()}><PhoneOff size={20} /><span>رفض</span></button><button className="call-control accept-control" onClick={() => void acceptCall()}><Phone size={20} /><span>قبول</span></button></div></div></div>}
 
       {call && <div className={`call-screen ${call.mode === "video" ? "video-call" : ""}`}>
         <div className="call-top">

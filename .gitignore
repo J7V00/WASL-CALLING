@@ -5,3 +5,5 @@ dist
 .firebase
 functions/node_modules
 functions/.env*
+GoogleService-Info.plist
+*.p8
