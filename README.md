@@ -68,7 +68,13 @@ Each user must sign in on each device, press the bell button in Wasl, and allow 
 
 Use the site over HTTPS. On iPhone/iPad, open Wasl in Safari, use **Share → Add to Home Screen**, launch the installed Wasl app, sign in, and allow notifications; background Web Push on iOS requires iOS/iPadOS 16.4 or newer and an installed web app. On Android, allow notifications for the browser or installed Wasl app. Browser/OS power-saving settings may still delay delivery.
 
-These are Web Push call alerts, not native phone calls: a notification can wake the service worker while Wasl is closed if the device is on and online, but it cannot ring a powered-off phone or guarantee a full-screen native call UI. A recipient taps the notification to open Wasl and accept while the call is still ringing. Native CallKit/Android ConnectionService behavior requires separate native mobile apps.
+The ringtone menu in Wasl selects one of three locally generated tones for an open page. When the page is closed, the notification uses the operating system's default notification sound; web apps cannot set a custom notification sound or force a heads-up banner/full-screen call UI. Android notification pop-up, sound, and vibration depend on the user's system notification/channel settings; iOS follows Focus and notification settings.
+
+These are Web Push call alerts, not native phone calls: a notification can wake the service worker while Wasl is closed if the device is on and online, but it cannot ring a powered-off phone or guarantee a full-screen native call UI. A recipient taps the notification to open Wasl and accept while the call is still ringing. Native custom call sounds and CallKit/Android ConnectionService behavior require separate native mobile apps.
+
+## Wasl brand assets
+
+The supplied navy/gradient and white logo variants are kept under `public/`: `wasl-logo-transparent.png` is used on light surfaces, `wasl-logo-on-dark.png` is available for dark surfaces, and `icon-192.png`, `icon-512.png`, `apple-touch-icon.png`, and the two favicon sizes are used for app/browser icons. The supplied web, standard, and dark icon exports are also retained there.
 
 ## Data model and access controls
 

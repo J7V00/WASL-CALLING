@@ -26,11 +26,15 @@ messaging.onBackgroundMessage((payload) => {
   const mode = data.callType === "video" ? "فيديو" : "صوتية";
   void self.registration.showNotification(`مكالمة ${mode} واردة`, {
     body: `يتصل بك ${data.callerName || "عضو وصل"}`,
-    icon: "/wasl-icon.svg",
-    badge: "/wasl-icon.svg",
+    icon: "/icon-192.png",
+    badge: "/favicon-32.png",
     tag: `wasl-call-${callId}`,
     renotify: true,
     requireInteraction: true,
+    silent: false,
+    dir: "rtl",
+    lang: "ar",
+    actions: [{ action: "open", title: "فتح وصل والرد" }],
     data: { callId },
     vibrate: [300, 150, 300, 150, 600],
   });

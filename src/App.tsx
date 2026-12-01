@@ -50,6 +50,7 @@ import { auth, db, firebaseApp, firebaseVapidKey, getRtcConfiguration, rtdb } fr
 import type { AllowedEmail, CallLog, Member } from "./lib/firebase.ts";
 
 type CallMode = "voice" | "video";
+type RingtoneStyle = "wasl" | "classic" | "soft";
 type ActiveCall = {
   id: string;
   peer: Member;
@@ -64,6 +65,63 @@ type ActiveCall = {
   startedAt?: number;
 };
 type SinkSelectableMedia = HTMLMediaElement & { setSinkId: (sinkId: string) => Promise<void> };
+
+const ringtonePatterns: Record<RingtoneStyle, {
+  label: string;
+  volume: number;
+  notes: Array<{ frequency: number; duration: number; gap: number }>;
+  repeatMs: number;
+}> = {
+  wasl: {
+    label: "وصل",
+    volume: 0.045,
+    notes: [
+      { frequency: 660, duration: 0.16, gap: 0.08 },
+      { frequency: 784, duration: 0.16, gap: 0.08 },
+      { frequency: 988, duration: 0.22, gap: 0.65 },
+    ],
+    repeatMs: 1550,
+  },
+  classic: {
+    label: "كلاسيكية",
+    volume: 0.045,
+    notes: [
+      { frequency: 880, duration: 0.18, gap: 0.12 },
+      { frequency: 880, duration: 0.18, gap: 0.12 },
+      { frequency: 659, duration: 0.24, gap: 0.7 },
+    ],
+    repeatMs: 1750,
+  },
+  soft: {
+    label: "هادئة",
+    volume: 0.03,
+    notes: [
+      { frequency: 523, duration: 0.28, gap: 0.16 },
+      { frequency: 659, duration: 0.28, gap: 0.78 },
+    ],
+    repeatMs: 1700,
+  },
+};
+
+function scheduleRingtone(
+  context: AudioContext,
+  oscillator: OscillatorNode,
+  gain: GainNode,
+  style: RingtoneStyle,
+) {
+  const pattern = ringtonePatterns[style];
+  const start = context.currentTime;
+  let offset = 0;
+  gain.gain.cancelScheduledValues(start);
+  for (const note of pattern.notes) {
+    const noteStart = start + offset;
+    oscillator.frequency.setValueAtTime(note.frequency, noteStart);
+    gain.gain.setValueAtTime(0.0001, noteStart);
+    gain.gain.linearRampToValueAtTime(pattern.volume, noteStart + 0.015);
+    gain.gain.setTargetAtTime(0.0001, noteStart + note.duration, 0.025);
+    offset += note.duration + note.gap;
+  }
+}
 
 const initials = (name: string) =>
   name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] ?? "").join("");
@@ -145,6 +203,11 @@ function App() {
   const [call, setCall] = useState<ActiveCall | null>(null);
   const [incoming, setIncoming] = useState<{ callId: string; from: string; mode: CallMode; createdAt: string } | null>(null);
   const [ringtoneMuted, setRingtoneMuted] = useState(false);
+  const [ringtoneStyle, setRingtoneStyle] = useState<RingtoneStyle>(() => {
+    const saved = localStorage.getItem("wasl-ringtone");
+    return saved === "classic" || saved === "soft" ? saved : "wasl";
+  });
+  const [showRingtoneSettings, setShowRingtoneSettings] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [callError, setCallError] = useState("");
   const [speakerOn, setSpeakerOn] = useState(true);
@@ -578,8 +641,7 @@ function App() {
     const context = new AudioContext();
     const oscillator = context.createOscillator();
     const gain = context.createGain();
-    oscillator.type = "sine";
-    oscillator.frequency.value = 660;
+    oscillator.type = "triangle";
     gain.gain.value = 0.0001;
     oscillator.connect(gain);
     gain.connect(context.destination);
@@ -587,22 +649,17 @@ function App() {
     void context.resume().catch((error: unknown) => {
       setCallError(`تعذر تشغيل تنبيه المكالمة: ${friendlyError(error)}`);
     });
-    const beep = () => {
-      const now = context.currentTime;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.setValueAtTime(0.045, now + 0.025);
-      gain.gain.setValueAtTime(0.0001, now + 0.24);
-      gain.gain.setValueAtTime(0.045, now + 0.32);
-      gain.gain.setValueAtTime(0.0001, now + 0.54);
-    };
-    beep();
-    const interval = window.setInterval(beep, 1400);
+    scheduleRingtone(context, oscillator, gain, ringtoneStyle);
+    const interval = window.setInterval(
+      () => scheduleRingtone(context, oscillator, gain, ringtoneStyle),
+      ringtonePatterns[ringtoneStyle].repeatMs,
+    );
     return () => {
       window.clearInterval(interval);
       oscillator.stop();
       void context.close();
     };
-  }, [incoming, ringtoneMuted]);
+  }, [incoming, ringtoneMuted, ringtoneStyle]);
   useEffect(() => {
     if (call?.status !== "active") return;
     const timer = window.setInterval(() => {
@@ -772,6 +829,43 @@ function App() {
       setPushMessage(`تعذر تفعيل التنبيهات: ${friendlyError(error)}`);
     } finally {
       setPushSetupBusy(false);
+    }
+  }
+
+  function changeRingtone(style: RingtoneStyle) {
+    setRingtoneStyle(style);
+    localStorage.setItem("wasl-ringtone", style);
+  }
+
+  function selectRingtone(value: string) {
+    if (value === "wasl" || value === "classic" || value === "soft") {
+      changeRingtone(value);
+    }
+  }
+
+  function previewRingtone() {
+    try {
+      const context = new AudioContext();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = "triangle";
+      gain.gain.value = 0.0001;
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start();
+      scheduleRingtone(context, oscillator, gain, ringtoneStyle);
+      void context.resume().then(() => {
+        window.setTimeout(() => {
+          oscillator.stop();
+          void context.close();
+        }, ringtonePatterns[ringtoneStyle].repeatMs);
+      }).catch((error: unknown) => {
+        setCallError(`تعذر تجربة الرنة: ${friendlyError(error)}`);
+        oscillator.stop();
+        void context.close();
+      });
+    } catch (error) {
+      setCallError(`تعذر تجربة الرنة: ${friendlyError(error)}`);
     }
   }
 
@@ -1231,7 +1325,7 @@ function App() {
     return (
       <main className="setup-screen" dir="rtl">
         <div className="setup-card">
-          <div className="brand-mark"><Heart size={20} fill="currentColor" /></div>
+          <div className="brand-mark brand-wordmark"><img src="/wasl-logo-transparent.png" alt="وصل WASL" /></div>
           <span className="eyebrow">وصل · مساحة خاصة</span>
           <h1>قريبون، أينما كنتم.</h1>
           <p>أضف بيانات مشروع Firebase لتفعيل تسجيل الدخول والمكالمات الخاصة.</p>
@@ -1252,7 +1346,7 @@ function App() {
       <main className="auth-page" dir="rtl">
         <div className="auth-decoration decoration-one" />
         <div className="auth-decoration decoration-two" />
-        <header className="auth-brand"><div className="brand-mark"><Heart size={18} fill="currentColor" /></div><span>وصل</span><small>مساحتكم الخاصة</small></header>
+        <header className="auth-brand"><div className="brand-mark brand-wordmark"><img src="/wasl-logo-transparent.png" alt="وصل WASL" /></div><small>مساحتكم الخاصة</small></header>
         <section className="auth-card">
           <div className="welcome-icon"><Sparkles size={21} /></div>
           <p className="eyebrow">{isRegister ? "انضم إلى دائرتك" : "أهلاً بعودتك"}</p>
@@ -1280,7 +1374,7 @@ function App() {
     <div className="app-shell" dir="rtl">
       <aside className="sidebar">
         <a className="brand-lockup" href="#" onClick={(event) => { event.preventDefault(); setPage("home"); }}>
-          <span className="brand-mark"><Heart size={18} fill="currentColor" /></span><span>وصل<small>مساحتكم الخاصة</small></span>
+          <picture className="brand-picture"><source media="(max-width: 700px)" srcSet="/icon-192.png" /><img src="/wasl-logo-transparent.png" alt="وصل WASL" /></picture><span className="brand-caption">مساحتكم الخاصة</span>
         </a>
         <div className="side-label">مساحتك</div>
         <nav className="side-nav">
@@ -1295,7 +1389,28 @@ function App() {
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div><span className="breadcrumb">وصل</span><span className="breadcrumb-separator">/</span><span>{page === "home" ? "الأعضاء" : page === "recents" ? "المكالمات الأخيرة" : "إدارة الدعوات"}</span></div><div className="topbar-actions"><span className="online-indicator"><i /> {activeCount} متصل الآن</span><button className="icon-button" title="المساعدة"><CircleHelp size={18} /></button><button className={`icon-button notification-button ${pushEnabled ? "notifications-enabled" : ""}`} title={pushEnabled ? "تنبيهات المكالمات مفعّلة" : "تفعيل تنبيهات المكالمات"} aria-label={pushEnabled ? "تحديث تنبيهات المكالمات" : "تفعيل تنبيهات المكالمات"} disabled={pushSetupBusy} onClick={() => void enableCallNotifications()}><Bell size={18} /><i /></button></div></header>
+        <header className="topbar">
+          <div><span className="breadcrumb">وصل</span><span className="breadcrumb-separator">/</span><span>{page === "home" ? "الأعضاء" : page === "recents" ? "المكالمات الأخيرة" : "إدارة الدعوات"}</span></div>
+          <div className="topbar-actions">
+            <span className="online-indicator"><i /> {activeCount} متصل الآن</span>
+            <button className="icon-button" title="المساعدة"><CircleHelp size={18} /></button>
+            <div className="ringtone-menu-anchor">
+              <button className="icon-button" title="إعدادات الرنة" aria-label="إعدادات رنة المكالمات" aria-expanded={showRingtoneSettings} onClick={() => setShowRingtoneSettings(!showRingtoneSettings)}><Volume2 size={18} /></button>
+              {showRingtoneSettings && <section className="ringtone-settings" aria-label="إعدادات رنة المكالمات">
+                <strong>رنة المكالمات</strong>
+                <label htmlFor="ringtone-style">اختر نغمتك</label>
+                <select id="ringtone-style" value={ringtoneStyle} onChange={(event) => selectRingtone(event.currentTarget.value)}>
+                  <option value="wasl">رنة وصل</option>
+                  <option value="classic">كلاسيكية</option>
+                  <option value="soft">هادئة</option>
+                </select>
+                <button className="button button-soft" onClick={previewRingtone}><Volume2 size={15} /> تجربة الرنة</button>
+                <small>هذه الرنة تعمل عندما تكون صفحة وصل مفتوحة. عند الإغلاق يستخدم النظام نغمة الإشعار الافتراضية.</small>
+              </section>}
+            </div>
+            <button className={`icon-button notification-button ${pushEnabled ? "notifications-enabled" : ""}`} title={pushEnabled ? "تنبيهات المكالمات مفعّلة" : "تفعيل تنبيهات المكالمات"} aria-label={pushEnabled ? "تحديث تنبيهات المكالمات" : "تفعيل تنبيهات المكالمات"} disabled={pushSetupBusy} onClick={() => void enableCallNotifications()}><Bell size={18} /><i /></button>
+          </div>
+        </header>
         <div className="page-content">
           {pushMessage && <div className={`alert-message page-alert push-status ${pushMessageError ? "push-error" : ""}`} role={pushMessageError ? "alert" : "status"}>{pushMessage}<button onClick={() => setPushMessage("")} aria-label="إغلاق"><X size={15} /></button></div>}
           {page === "home" && <>
@@ -1352,7 +1467,14 @@ function App() {
       {incoming && <div className="incoming-backdrop"><div className="incoming-card"><button className="ringtone-toggle icon-button" title={ringtoneMuted ? "تشغيل التنبيه" : "كتم التنبيه"} onClick={() => setRingtoneMuted(!ringtoneMuted)}>{ringtoneMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}</button><div className="incoming-rings"><div className="avatar avatar-large">{initials(displayName(members.find((item) => item.id === incoming.from)))}</div><span /></div><span className="eyebrow">مكالمة {incoming.mode === "video" ? "فيديو" : "صوتية"} واردة</span><h2>{displayName(members.find((item) => item.id === incoming.from))}</h2><p>يتصل بك الآن...</p><div className="incoming-actions"><button className="call-control decline-control" onClick={() => void declineCall()}><PhoneOff size={20} /><span>رفض</span></button><button className="call-control accept-control" onClick={() => void acceptCall()}><Phone size={20} /><span>قبول</span></button></div></div></div>}
 
       {call && <div className={`call-screen ${call.mode === "video" ? "video-call" : ""}`}>
-        <div className="call-top"><button className="icon-button call-back" onClick={() => void finishCall()}><ArrowDownLeft size={19} /></button><div><span className="eyebrow">{call.mode === "video" ? "مكالمة فيديو" : "مكالمة صوتية"}</span><span className="call-top-status">{call.status === "active" ? formatDuration(callSeconds) : call.status === "ringing" ? "جارٍ الاتصال..." : "جارٍ توصيل المكالمة..."}</span></div><button className="icon-button" title="خيارات المكالمة"><MoreHorizontal size={20} /></button></div>
+        <div className="call-top">
+          <button className="icon-button call-back" onClick={() => void finishCall()}><ArrowDownLeft size={19} /></button>
+          <div className="call-brand-status">
+            <img src="/wasl-logo-on-dark.png" alt="وصل WASL" />
+            <div><span className="eyebrow">{call.mode === "video" ? "مكالمة فيديو" : "مكالمة صوتية"}</span><span className="call-top-status">{call.status === "active" ? formatDuration(callSeconds) : call.status === "ringing" ? "جارٍ الاتصال..." : "جارٍ توصيل المكالمة..."}</span></div>
+          </div>
+          <button className="icon-button" title="خيارات المكالمة"><MoreHorizontal size={20} /></button>
+        </div>
         <div className="call-stage">{call.mode === "video" && <video ref={remoteVideoRef} className="remote-video" autoPlay playsInline />}{call.mode === "video" && <video ref={videoRef} className="local-video" autoPlay muted playsInline />}{callError && <div className="call-inline-error" role="alert">{callError}</div>}{(!call.remoteStream || call.mode === "voice") && <><div className="call-avatar-wrap"><div className="call-avatar">{initials(displayName(call.peer))}</div><div className="call-pulse" /></div><h1>{displayName(call.peer)}</h1><p>{call.status === "active" ? formatDuration(callSeconds) : call.status === "ringing" ? "بانتظار الإجابة..." : "جاري ربط الاتصال..."}</p></>}</div>
         <div className="call-bottom"><div className="call-controls"><button className={`call-control ${call.muted ? "control-active" : ""}`} onClick={toggleMute}>{call.muted ? <MicOff /> : <Mic />}<span>{call.muted ? "إلغاء الكتم" : "كتم الصوت"}</span></button>{call.mode === "video" && <button className={`call-control ${!call.cameraEnabled ? "control-active" : ""}`} onClick={toggleCamera}>{call.cameraEnabled ? <Video /> : <VideoOff />}<span>{call.cameraEnabled ? "إيقاف الكاميرا" : "تشغيل الكاميرا"}</span></button>}{speakerSupported && <button className={`call-control ${!speakerOn ? "control-active" : ""}`} onClick={() => void toggleSpeaker()}>{speakerOn ? <Volume2 /> : <Headphones />}<span>{speakerOn ? "مكبر الصوت" : "مخرج بديل"}</span></button>}<button className="call-control end-control" onClick={() => void finishCall()}><PhoneOff /><span>إنهاء</span></button></div></div>
         <audio ref={audioRef} autoPlay />
