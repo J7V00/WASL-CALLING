@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ionic_callkit_incoming_call">مكالمة واردة</string>
+    <string name="ionic_callkit_incoming_video_call">مكالمة فيديو واردة</string>
+    <string name="ionic_callkit_answer">رد</string>
+    <string name="ionic_callkit_decline">رفض</string>
+
+    <color name="ionic_callkit_background">#0B1028</color>
+    <color name="ionic_callkit_primary_text">#FFFFFFFF</color>
+    <color name="ionic_callkit_secondary_text">#B3FFFFFF</color>
+    <color name="ionic_callkit_answer">#FF10B981</color>
+    <color name="ionic_callkit_decline">#FFEF4444</color>
+</resources>
