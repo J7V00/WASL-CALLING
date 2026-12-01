@@ -1,0 +1,146 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email is string;
+    }
+
+    function ownInvitationPath() {
+      return /databases/$(database)/documents/allowed_emails/$(request.auth.token.email);
+    }
+
+    function activeMember() {
+      return signedIn()
+        && exists(ownInvitationPath())
+        && get(ownInvitationPath()).data.is_active == true;
+    }
+
+    function isAdmin() {
+      return activeMember() && get(ownInvitationPath()).data.role == 'admin';
+    }
+
+    function activeProfile(uid) {
+      return exists(/databases/$(database)/documents/profiles/$(uid))
+        && get(/databases/$(database)/documents/profiles/$(uid)).data.is_active == true;
+    }
+
+    function callParticipant() {
+      return activeMember()
+        && (resource.data.caller_id == request.auth.uid
+          || resource.data.callee_id == request.auth.uid);
+    }
+
+    match /allowed_emails/{email} {
+      allow get: if isAdmin() || (signedIn() && email == request.auth.token.email);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.email == email
+        && request.resource.data.email.matches('^[^@]+@[^@]+\\.[^@]+$')
+        && request.resource.data.role in ['admin', 'member']
+        && request.resource.data.default_display_name is string
+        && request.resource.data.is_active is bool;
+      allow delete: if isAdmin();
+    }
+
+    match /profiles/{uid} {
+      allow read: if activeMember() && (resource.data.is_active == true || isAdmin());
+      allow create: if activeMember()
+        && request.auth.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.display_name == get(ownInvitationPath()).data.default_display_name
+        && request.resource.data.role == get(ownInvitationPath()).data.role
+        && request.resource.data.is_active == true
+        && request.resource.data.is_online is bool
+        && request.resource.data.last_seen is timestamp;
+      allow update: if isAdmin()
+        || (activeMember()
+          && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['email', 'display_name', 'role', 'is_active', 'is_online', 'last_seen'])
+          && request.resource.data.email == request.auth.token.email
+          && request.resource.data.display_name == get(ownInvitationPath()).data.default_display_name
+          && request.resource.data.role == get(ownInvitationPath()).data.role
+          && request.resource.data.is_active == true
+          && request.resource.data.is_online is bool
+          && request.resource.data.last_seen is timestamp);
+      allow delete: if isAdmin();
+    }
+
+    match /custom_nicknames/{nicknameId} {
+      allow read: if activeMember() && resource.data.owner_id == request.auth.uid;
+      allow delete: if activeMember() && resource.data.owner_id == request.auth.uid;
+      allow create, update: if activeMember()
+        && request.resource.data.owner_id == request.auth.uid
+        && request.resource.data.target_user_id is string
+        && request.resource.data.nickname is string
+        && request.resource.data.nickname.size() > 0
+        && request.resource.data.nickname.size() <= 80;
+    }
+
+    match /push_tokens/{uid}/devices/{deviceId} {
+      allow read: if activeMember() && request.auth.uid == uid;
+      allow create, update: if activeMember()
+        && request.auth.uid == uid
+        && request.resource.data.owner_id == uid
+        && request.resource.data.token is string
+        && request.resource.data.token.size() > 0
+        && request.resource.data.token.size() <= 4096;
+      allow delete: if activeMember()
+        && request.auth.uid == uid
+        && resource.data.owner_id == uid;
+    }
+
+    match /calls/{callId} {
+      allow read: if callParticipant();
+      allow create: if activeMember()
+        && request.resource.data.caller_id == request.auth.uid
+        && request.resource.data.callee_id is string
+        && request.resource.data.callee_id != request.auth.uid
+        && activeProfile(request.resource.data.callee_id)
+        && request.resource.data.call_type in ['voice', 'video']
+        && request.resource.data.status == 'ringing';
+      allow update: if callParticipant()
+        && request.resource.data.caller_id == resource.data.caller_id
+        && request.resource.data.callee_id == resource.data.callee_id
+        && request.resource.data.call_type == resource.data.call_type
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'offer', 'answer', 'ended_at'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['offer'])
+          || request.auth.uid == resource.data.caller_id)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['answer'])
+          || request.auth.uid == resource.data.callee_id)
+        && (request.resource.data.status == resource.data.status
+          || (request.auth.uid == resource.data.callee_id
+            && request.resource.data.status in ['accepted', 'rejected', 'connecting', 'missed', 'ended'])
+          || (request.auth.uid == resource.data.caller_id
+            && request.resource.data.status in ['missed', 'ended']));
+      allow delete: if false;
+
+      match /{candidateSet}/{candidateId} {
+        function ownsCandidateSet() {
+          return (candidateSet == 'caller_candidates'
+              && get(/databases/$(database)/documents/calls/$(callId)).data.caller_id == request.auth.uid)
+            || (candidateSet == 'callee_candidates'
+              && get(/databases/$(database)/documents/calls/$(callId)).data.callee_id == request.auth.uid);
+        }
+        allow read: if activeMember()
+          && (get(/databases/$(database)/documents/calls/$(callId)).data.caller_id == request.auth.uid
+            || get(/databases/$(database)/documents/calls/$(callId)).data.callee_id == request.auth.uid);
+        allow create: if activeMember() && ownsCandidateSet()
+          && candidateSet in ['caller_candidates', 'callee_candidates'];
+        allow update, delete: if false;
+      }
+    }
+
+    match /call_logs/{logId} {
+      allow read: if activeMember() && resource.data.owner_id == request.auth.uid;
+      allow create, update: if activeMember()
+        && request.resource.data.owner_id == request.auth.uid
+        && (request.resource.data.caller_id == request.auth.uid
+          || request.resource.data.callee_id == request.auth.uid)
+        && request.resource.data.call_type in ['voice', 'video']
+        && request.resource.data.status in ['missed', 'declined', 'completed'];
+      allow delete: if false;
+    }
+  }
+}
