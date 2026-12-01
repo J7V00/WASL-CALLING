@@ -133,7 +133,7 @@ async function sendFcmBatches(entries, data, platform) {
   }
 }
 
-async function sendToMember(uid, data, { webOnly = false } = {}) {
+async function sendToMember(uid, data, { webOnly = false, iosOnly = false, includeIos = true } = {}) {
   const tokenSnapshot = await firestore.collectionGroup("devices")
     .where("owner_id", "==", uid)
     .get();
@@ -148,9 +148,9 @@ async function sendToMember(uid, data, { webOnly = false } = {}) {
     .filter((entry) => typeof entry.token === "string" && entry.token.length > 0);
   if (tokens.length === 0) return;
 
-  const webTokens = tokens.filter((entry) => entry.platform === "web");
-  const androidTokens = webOnly ? [] : tokens.filter((entry) => entry.platform === "android");
-  const iosTokens = webOnly ? [] : tokens.filter((entry) => entry.platform === "ios");
+  const webTokens = iosOnly ? [] : tokens.filter((entry) => entry.platform === "web");
+  const androidTokens = webOnly || iosOnly ? [] : tokens.filter((entry) => entry.platform === "android");
+  const iosTokens = webOnly || !includeIos ? [] : tokens.filter((entry) => entry.platform === "ios");
   const tasks = [];
   if (webTokens.length > 0) tasks.push(sendFcmBatches(webTokens, data, "web"));
   if (androidTokens.length > 0) {
@@ -197,33 +197,48 @@ export const notifyIncomingCall = onDocumentCreated(
   {
     document: "calls/{callId}",
     region: process.env.FUNCTION_REGION ?? "us-central1",
-    secrets: apnsSecrets,
   },
   async (event) => {
     const call = event.data?.data();
     if (!call || call.status !== "ringing") return;
 
-    const [callerProfile, privateName] = await Promise.all([
-      firestore.collection("profiles").doc(call.caller_id).get(),
-      firestore.collection("custom_nicknames").doc(`${call.callee_id}_${call.caller_id}`).get(),
-    ]);
-    const callerName = privateName.get("nickname")
-      || callerProfile.get("display_name")
-      || "عضو وصل";
-    await sendToMember(call.callee_id, {
-      event: "incoming_call",
-      callId: event.params.callId,
-      callType: call.call_type === "video" ? "video" : "voice",
-      callerName: String(callerName),
-    });
+    await sendIncomingCallPush(call, event.params.callId, { includeIos: false });
   },
 );
+
+export const notifyIncomingIosCall = onDocumentCreated(
+  {
+    document: "calls/{callId}",
+    region: process.env.FUNCTION_REGION ?? "us-central1",
+    secrets: apnsSecrets,
+  },
+  async (event) => {
+    const call = event.data?.data();
+    if (!call || call.status !== "ringing") return;
+    await sendIncomingCallPush(call, event.params.callId, { iosOnly: true });
+  },
+);
+
+async function sendIncomingCallPush(call, callId, deliveryOptions) {
+  const [callerProfile, privateName] = await Promise.all([
+    firestore.collection("profiles").doc(call.caller_id).get(),
+    firestore.collection("custom_nicknames").doc(`${call.callee_id}_${call.caller_id}`).get(),
+  ]);
+  const callerName = privateName.get("nickname")
+    || callerProfile.get("display_name")
+    || "عضو وصل";
+  await sendToMember(call.callee_id, {
+    event: "incoming_call",
+    callId,
+    callType: call.call_type === "video" ? "video" : "voice",
+    callerName: String(callerName),
+  }, deliveryOptions);
+}
 
 export const clearIncomingCallNotification = onDocumentUpdated(
   {
     document: "calls/{callId}",
     region: process.env.FUNCTION_REGION ?? "us-central1",
-    secrets: apnsSecrets,
   },
   async (event) => {
     const before = event.data?.before.data();
@@ -243,8 +258,31 @@ export const clearIncomingCallNotification = onDocumentUpdated(
       callId: event.params.callId,
     };
     await Promise.all([
-      sendToMember(after.callee_id, data),
-      sendToMember(after.caller_id, data),
+      sendToMember(after.callee_id, data, { includeIos: false }),
+      sendToMember(after.caller_id, data, { includeIos: false }),
+    ]);
+  },
+);
+
+export const clearIncomingIosCallNotification = onDocumentUpdated(
+  {
+    document: "calls/{callId}",
+    region: process.env.FUNCTION_REGION ?? "us-central1",
+    secrets: apnsSecrets,
+  },
+  async (event) => {
+    const before = event.data?.before.data();
+    const after = event.data?.after.data();
+    if (!before || !after || before.status === after.status) return;
+    if (!["rejected", "ended", "missed"].includes(after.status)) return;
+
+    const data = {
+      event: "call_ended",
+      callId: event.params.callId,
+    };
+    await Promise.all([
+      sendToMember(after.callee_id, data, { iosOnly: true }),
+      sendToMember(after.caller_id, data, { iosOnly: true }),
     ]);
   },
 );

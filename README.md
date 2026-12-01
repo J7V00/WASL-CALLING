@@ -22,22 +22,23 @@ Wasl is an invite-only, Arabic RTL voice and video calling app. It uses Firebase
    npx firebase-tools use --add
    ```
 
-6. For iOS native incoming calls, create an APNs authentication key in the Apple Developer portal and enable **Push Notifications** and **Background Modes → Voice over IP** for the app. In the project root, securely set the key values (the CLI prompts for each value; never commit them):
+6. Deploy the Firebase rules, indexes, and web/Android call functions:
+
+   ```sh
+   npx firebase-tools deploy --only firestore:rules,firestore:indexes,database,functions:mirrorPresence,functions:notifyIncomingCall,functions:clearIncomingCallNotification,functions:expireRingingCalls
+   ```
+
+   Cloud Functions and the scheduled missed-call cleanup require the **Blaze** plan. The Realtime Database instance and Cloud Functions must use compatible regions. If the RTDB is not in `us-central1`, change the `region` in `functions/index.js` to match before deploying. For web/PWA notifications, also set `VITE_FIREBASE_VAPID_KEY` in `.env` and Render using the public key from Firebase **Project settings → Cloud Messaging → Web Push certificates**.
+7. For native iOS incoming calls only, create an APNs authentication key in the Apple Developer portal, enable **Push Notifications** and **Background Modes → Voice over IP**, then securely set the secrets:
 
    ```sh
    npx firebase-tools functions:secrets:set APNS_KEY_ID
    npx firebase-tools functions:secrets:set APNS_TEAM_ID
    npx firebase-tools functions:secrets:set APNS_PRIVATE_KEY
+   npx firebase-tools deploy --only functions:notifyIncomingIosCall,functions:clearIncomingIosCallNotification
    ```
 
    `APNS_PRIVATE_KEY` is the contents of the Apple `.p8` key. The default APNs environment is `sandbox`; set `APNS_ENVIRONMENT=production` in `functions/.env.<project-id>` for a production-signed iOS app. The default bundle ID is `com.wasl.privatecalling`.
-7. Deploy Firestore rules/indexes, RTDB rules, and Cloud Functions:
-
-   ```sh
-   npx firebase-tools deploy --only firestore:rules,firestore:indexes,database,functions
-   ```
-
-   Cloud Functions and the scheduled missed-call cleanup require the **Blaze** plan. The Realtime Database instance and Cloud Functions must use compatible regions. If the RTDB is not in `us-central1`, change the `region` in `functions/index.js` to match before deploying.
 8. In **Firestore Data**, bootstrap the first admin by creating a document in `allowed_emails`. Use the lowercase email as the document ID, with fields:
 
    Add these fields: `email` (string, same lowercase address), `role` (`admin`), `default_display_name` (string), and `is_active` (boolean). `created_at` may be added as a Firestore timestamp.
